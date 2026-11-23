@@ -1540,6 +1540,7 @@ public:
         activeChannelMap = {};
         suspendedUntil = std::numeric_limits<UInt64>::max();
         detectedSetupChange = false;
+        workgroup = coreAudioDevice.getAudioWorkgroup();
 
         for (const auto direction : getAllPlaybackDirections())
         {
@@ -1601,6 +1602,8 @@ public:
     int getNumOverloads() const { return processor.getNumOverloads(); }
 
     void deviceSetupChanged() { detectedSetupChange = true; }
+
+    AudioWorkgroup getWorkgroup() const { return workgroup; }
 
 private:
     void stopInternal()
@@ -1726,6 +1729,7 @@ private:
     AudioDevice coreAudioDevice;
     DeviceSetup setup;
     std::array<ChannelMap, 2> activeChannelMap;
+    AudioWorkgroup workgroup;
     DeviceSetupChangedListener* listener;
     AudioIODeviceCallback* callback{};
     std::map<PlaybackDirection, AudioBuffer<float>> buffers;
@@ -2255,7 +2259,7 @@ private:
 
         AudioWorkgroup getWorkgroup() const final
         {
-            return aggregateDevice.getAudioWorkgroup();
+            return playbackHandler.getWorkgroup();
         }
 
         //==============================================================================
