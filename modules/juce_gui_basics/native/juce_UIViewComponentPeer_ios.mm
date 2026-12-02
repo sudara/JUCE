@@ -295,23 +295,26 @@ using namespace juce;
 @interface JuceUITextSelectionRect : UITextSelectionRect
 {
     CGRect _rect;
+    BOOL _containsStart, _containsEnd;
 }
 
 @end
 
 @implementation JuceUITextSelectionRect
 
-+ (instancetype) withRect: (CGRect) rect
++ (instancetype) withRect: (CGRect) rect containsStart: (BOOL) start containsEnd: (BOOL) end
 {
     auto* result = [[JuceUITextSelectionRect alloc] init];
     result->_rect = rect;
+    result->_containsStart = start;
+    result->_containsEnd = end;
     return [result autorelease];
 }
 
 - (CGRect) rect { return _rect; }
 - (NSWritingDirection) writingDirection { return NSWritingDirectionNatural; }
-- (BOOL) containsStart { return NO; }
-- (BOOL) containsEnd   { return NO; }
+- (BOOL) containsStart { return _containsStart; }
+- (BOOL) containsEnd   { return _containsEnd; }
 - (BOOL) isVertical    { return NO; }
 
 @end
@@ -441,6 +444,9 @@ public:
     bool isFocused() const override;
     void grabFocus() override;
     void textInputRequired (Point<int>, TextInputTarget&) override;
+    void beginNativeTextSelection (TextInputTarget&);
+    void endNativeTextSelection();
+    void updateNativeTextSelectionLayout();
     void dismissPendingTextInput() override;
     void closeInputMethodContext() override;
 
@@ -495,6 +501,11 @@ public:
     bool fullScreen = false, insideDrawRect = false;
     NSUniquePtr<JuceTextView> hiddenTextInput { [[JuceTextView alloc] initWithOwner: this] };
     NSUniquePtr<JuceTextInputTokenizer> tokenizer { [[JuceTextInputTokenizer alloc] initWithPeer: this] };
+    NSUniquePtr<UITextInteraction> textInteraction;
+    Component::SafePointer<TextEditor> editorWithNativeSelection;
+    std::optional<Colour> highlightColourToRestore;
+    bool caretVisibleToRestore = true;
+    std::tuple<Range<int>, Rectangle<int>, Rectangle<int>> nativeSelectionLayout;
     SharedResourcePointer<WindowSceneTracker> windowSceneTracker;
 
     static int64 getMouseTime (NSTimeInterval timestamp) noexcept
@@ -1232,6 +1243,44 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
     return self;
 }
 
+- (BOOL) pointInside: (CGPoint) point withEvent: (UIEvent*) event
+{
+    if (owner == nullptr || owner->textInteraction == nullptr)
+        return [super pointInside: point withEvent: event];
+
+    auto* target = [self getTextInputTarget];
+    auto* comp = dynamic_cast<Component*> (target);
+
+    if (comp == nullptr)
+        return NO;
+
+    auto& peerComp = owner->getComponent();
+    auto* hit = peerComp.getComponentAt (detail::ScalingHelpers::unscaledScreenPosToScaled (peerComp, convertToPointFloat (point)));
+
+    if (hit == comp || comp->isParentOf (hit))
+        return YES;
+
+    const auto selection = target->getHighlightedRegion();
+
+    if (selection.isEmpty())
+        return NO;
+
+    // The selection handles reach outside the editor
+    const auto isNearHandle = [&] (int index)
+    {
+        const auto caret = [self caretRectForPosition: [JuceUITextPosition withIndex: index]];
+        return CGRectContainsPoint (CGRectInset (caret, -20.0, -20.0), point);
+    };
+
+    return isNearHandle (selection.getStart()) || isNearHandle (selection.getEnd());
+}
+
+// The text interaction's gestures own these touches, so the JUCE view must not see them too
+- (void) touchesBegan: (NSSet*) touches withEvent: (UIEvent*) event {}
+- (void) touchesMoved: (NSSet*) touches withEvent: (UIEvent*) event {}
+- (void) touchesEnded: (NSSet*) touches withEvent: (UIEvent*) event {}
+- (void) touchesCancelled: (NSSet*) touches withEvent: (UIEvent*) event {}
+
 - (BOOL) canPerformAction: (SEL) action withSender: (id) sender
 {
     if ([self getTextInputTarget] != nullptr)
@@ -1477,13 +1526,13 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
     if (position == nil)
         return CGRectZero;
 
-    // Currently we ignore the requested position and just return the text editor's caret position
     if (auto* target = [self getTextInputTarget])
     {
         if (auto* comp = dynamic_cast<Component*> (target))
         {
-            const auto areaOnDesktop = comp->localAreaToGlobal (target->getCaretRectangle());
-            return convertToCGRect (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop));
+            const auto index = jlimit (0, target->getTotalNumChars(), position->index);
+            const auto areaOnDesktop = comp->localAreaToGlobal (target->getCaretRectangleForCharIndex (index));
+            return convertToCGRect (owner->globalToLocal (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop)));
         }
     }
 
@@ -1503,7 +1552,7 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
     {
         if (auto* comp = dynamic_cast<Component*> (target))
         {
-            const auto pointOnDesktop = detail::ScalingHelpers::unscaledScreenPosToScaled (convertToPointFloat (point));
+            const auto pointOnDesktop = detail::ScalingHelpers::unscaledScreenPosToScaled (owner->localToGlobal (convertToPointFloat (point)));
             return target->getCharIndexForPoint (comp->getLocalPoint (nullptr, pointOnDesktop).roundToInt());
         }
     }
@@ -1630,7 +1679,7 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
             if (! list.isEmpty())
             {
                 const auto areaOnDesktop = comp->localAreaToGlobal (list.getRectangle (0));
-                return convertToCGRect (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop));
+                return convertToCGRect (owner->globalToLocal (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop)));
             }
         }
     }
@@ -1644,16 +1693,24 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
     {
         if (auto* comp = dynamic_cast<Component*> (target))
         {
-            const auto list = target->getTextBounds ([range range]);
+            auto list = target->getTextBounds ([range range]);
+            list.clipTo (comp->getLocalBounds());
+
+            const auto [first, last] = std::minmax_element (list.begin(), list.end(), [] (const auto& a, const auto& b)
+            {
+                return std::make_tuple (a.getY(), a.getX()) < std::make_tuple (b.getY(), b.getX());
+            });
 
             auto* result = [NSMutableArray arrayWithCapacity: (NSUInteger) list.getNumRectangles()];
 
             for (const auto& rect : list)
             {
                 const auto areaOnDesktop = comp->localAreaToGlobal (rect);
-                const auto nativeArea = convertToCGRect (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop));
+                const auto nativeArea = convertToCGRect (owner->globalToLocal (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop)));
 
-                [result addObject: [JuceUITextSelectionRect withRect: nativeArea]];
+                [result addObject: [JuceUITextSelectionRect withRect: nativeArea
+                                                       containsStart: &rect == first
+                                                         containsEnd: &rect == last]];
             }
 
             return result;
@@ -1883,6 +1940,7 @@ UIViewComponentPeer::UIViewComponentPeer (Component& comp,
 
 UIViewComponentPeer::~UIViewComponentPeer()
 {
+    endNativeTextSelection();
     windowSceneTracker->removeListener (*this);
 
     if (iOSGlobals::currentlyFocusedPeer == this)
@@ -2054,7 +2112,7 @@ bool UIViewComponentPeer::contains (Point<int> localPos, bool trueIfInAChildWind
     if (trueIfInAChildWindow)
         return v != nil;
 
-    return v == view;
+    return v == view || [v isDescendantOfView: hiddenTextInput.get()];
 }
 
 bool UIViewComponentPeer::setAlwaysOnTop (bool alwaysOnTop)
@@ -2311,13 +2369,94 @@ void UIViewComponentPeer::grabFocus()
     }
 }
 
-void UIViewComponentPeer::textInputRequired (Point<int>, TextInputTarget&)
+void UIViewComponentPeer::beginNativeTextSelection (TextInputTarget& target)
 {
+    endNativeTextSelection();
+
+    if (auto* editor = dynamic_cast<TextEditor*> (&target))
+    {
+        editorWithNativeSelection = editor;
+
+        if (editor->isColourSpecified (TextEditor::highlightColourId))
+            highlightColourToRestore = editor->findColour (TextEditor::highlightColourId);
+
+        caretVisibleToRestore = editor->isCaretVisible();
+
+        editor->setColour (TextEditor::highlightColourId, Colours::transparentBlack);
+        editor->setCaretVisible (false);
+    }
+
+    auto* input = hiddenTextInput.get();
+    input.frame = view.bounds;
+    input.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+    textInteraction.reset ([[UITextInteraction textInteractionForMode: UITextInteractionModeEditable] retain]);
+    textInteraction.get().textInput = input;
+    [input addInteraction: textInteraction.get()];
+}
+
+void UIViewComponentPeer::endNativeTextSelection()
+{
+    if (textInteraction == nullptr)
+        return;
+
+    auto* input = hiddenTextInput.get();
+    [input removeInteraction: textInteraction.get()];
+    textInteraction.reset();
+    input.autoresizingMask = UIViewAutoresizingNone;
+    input.frame = CGRectMake (0.0, 0.0, 1.0, 1.0);
+
+    if (auto* editor = editorWithNativeSelection.getComponent())
+    {
+        if (highlightColourToRestore.has_value())
+            editor->setColour (TextEditor::highlightColourId, *highlightColourToRestore);
+        else
+            editor->removeColour (TextEditor::highlightColourId);
+
+        editor->setCaretVisible (caretVisibleToRestore);
+    }
+
+    editorWithNativeSelection = nullptr;
+    highlightColourToRestore.reset();
+}
+
+void UIViewComponentPeer::updateNativeTextSelectionLayout()
+{
+    if (textInteraction == nullptr)
+        return;
+
+    auto* target = findCurrentTextInputTarget();
+    auto* comp = dynamic_cast<Component*> (target);
+
+    if (comp == nullptr)
+        return;
+
+    const auto range = target->getHighlightedRegion();
+    const auto caretInView = [&] (int index)
+    {
+        const auto areaOnDesktop = comp->localAreaToGlobal (target->getCaretRectangleForCharIndex (index));
+        return globalToLocal (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop));
+    };
+
+    const auto previous = std::exchange (nativeSelectionLayout,
+                                         std::tuple (range, caretInView (range.getStart()), caretInView (range.getEnd())));
+
+    // UIKit only asks where the selection is when it hears of a change, so tell it when the editor moved
+    if (std::get<0> (previous) == range && previous != nativeSelectionLayout)
+        closeInputMethodContext();
+}
+
+void UIViewComponentPeer::textInputRequired (Point<int>, TextInputTarget& target)
+{
+    beginNativeTextSelection (target);
+
     // We need to reload the text input session so that the keyboard can change types if necessary.
     if ([hiddenTextInput.get() isFirstResponder])
         [hiddenTextInput.get() reloadInputViews];
     else
         [hiddenTextInput.get() becomeFirstResponder];
+
+    closeInputMethodContext();
 }
 
 void UIViewComponentPeer::closeInputMethodContext()
@@ -2336,12 +2475,14 @@ void UIViewComponentPeer::dismissPendingTextInput()
 {
     closeInputMethodContext();
     [hiddenTextInput.get() resignFirstResponder];
+    endNativeTextSelection();
 }
 
 //==============================================================================
 void UIViewComponentPeer::displayLinkCallback (double timestampSec)
 {
     callVBlankListeners (timestampSec);
+    updateNativeTextSelectionLayout();
 
     if (deferredRepaints.isEmpty())
         return;
