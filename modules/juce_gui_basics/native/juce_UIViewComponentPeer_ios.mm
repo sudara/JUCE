@@ -2535,6 +2535,10 @@ void UIViewComponentPeer::beginNativeTextSelection (TextInputTarget& target)
 {
     endNativeTextSelection();
 
+    if (auto* comp = dynamic_cast<Component*> (&target))
+        if (! (bool) comp->getProperties().getWithDefault ("nativeTextSelection", true))
+            return;
+
     if (auto* editor = dynamic_cast<TextEditor*> (&target))
     {
         editorWithNativeSelection = editor;
