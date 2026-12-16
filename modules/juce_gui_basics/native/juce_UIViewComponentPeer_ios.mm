@@ -1484,7 +1484,17 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
 - (void) selectAll: (id) sender
 {
     if (auto* target = [self getTextInputTarget])
+    {
+        if (delegate != nil)
+            [delegate selectionWillChange: self];
+
         target->setHighlightedRegion ({ 0, target->getTotalNumChars() });
+
+        if (delegate != nil)
+            [delegate selectionDidChange: self];
+
+        owner->updateNativeTextSelectionLayout (false);
+    }
 }
 
 - (void) deleteBackward
@@ -1773,16 +1783,24 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
     {
         case UITextLayoutDirectionLeft:
         case UITextLayoutDirectionRight:
-            return position->index + (int) (offset * (direction == UITextLayoutDirectionLeft ? -1 : 1));
+        {
+            const auto index = position->index + (int) (offset * (direction == UITextLayoutDirectionLeft ? -1 : 1));
+
+            if (auto* target = [self getTextInputTarget])
+                return jlimit (0, target->getTotalNumChars(), index);
+
+            return index;
+        }
 
         case UITextLayoutDirectionUp:
         case UITextLayoutDirectionDown:
         {
             if (auto* target = [self getTextInputTarget])
             {
-                const auto originalRectangle = target->getCaretRectangleForCharIndex (position->index);
+                const auto startIndex = jlimit (0, target->getTotalNumChars(), position->index);
+                const auto originalRectangle = target->getCaretRectangleForCharIndex (startIndex);
 
-                auto testIndex = position->index;
+                auto testIndex = startIndex;
 
                 for (auto lineOffset = 0; lineOffset < offset; ++lineOffset)
                 {
