@@ -1061,6 +1061,8 @@ private:
 
     struct Thread
     {
+        Thread() {}
+
         ~Thread()
         {
             shouldExit = true;
