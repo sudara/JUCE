@@ -369,7 +369,7 @@ struct CADisplayLinkDeleter
 
 @end
 
-@interface JuceUIView : UIView<CALayerDelegate>
+@interface JuceUIView : UIView<CALayerDelegate, UIDropInteractionDelegate>
 {
 @public
     UIViewComponentPeer* owner;
@@ -775,6 +775,10 @@ public:
 
     API_AVAILABLE (ios (13.0)) void onHover (UIHoverGestureRecognizer*, MouseInputSource::InputSourceType);
     void onScroll (UIPanGestureRecognizer*);
+
+    DragInfo getDragInfo (id<UIDropSession>);
+    bool sendDragCallback (bool (ComponentPeer::*) (const DragInfo&), id<UIDropSession>);
+    void performDrop (id<UIDropSession>);
 
     Range<int> getMarkedTextRange() const
     {
@@ -1216,6 +1220,8 @@ MultiTouchMapper<UITouch*> UIViewComponentPeer::currentTouches;
         [self addGestureRecognizer: panRecognizer];
     }
 
+    [self addInteraction: [[[UIDropInteraction alloc] initWithDelegate: self] autorelease]];
+
     return self;
 }
 
@@ -1335,6 +1341,39 @@ MultiTouchMapper<UITouch*> UIViewComponentPeer::currentTouches;
 {
     if (owner != nullptr)
         owner->onScroll (gesture);
+}
+
+//==============================================================================
+- (UIDropProposal*) dropInteraction: (UIDropInteraction*) interaction sessionDidUpdate: (id<UIDropSession>) session
+{
+    ignoreUnused (interaction);
+
+    const auto accepted = owner != nullptr && owner->sendDragCallback (&UIViewComponentPeer::handleDragMove, session);
+    return [[[UIDropProposal alloc] initWithDropOperation: accepted ? UIDropOperationCopy : UIDropOperationCancel] autorelease];
+}
+
+- (void) dropInteraction: (UIDropInteraction*) interaction sessionDidExit: (id<UIDropSession>) session
+{
+    ignoreUnused (interaction);
+
+    if (owner != nullptr)
+        owner->sendDragCallback (&UIViewComponentPeer::handleDragExit, session);
+}
+
+- (void) dropInteraction: (UIDropInteraction*) interaction sessionDidEnd: (id<UIDropSession>) session
+{
+    ignoreUnused (interaction);
+
+    if (owner != nullptr)
+        owner->sendDragCallback (&UIViewComponentPeer::handleDragExit, session);
+}
+
+- (void) dropInteraction: (UIDropInteraction*) interaction performDrop: (id<UIDropSession>) session
+{
+    ignoreUnused (interaction);
+
+    if (owner != nullptr)
+        owner->performDrop (session);
 }
 
 static std::optional<int> getKeyCodeForSpecialCharacterString (StringRef characters)
@@ -2795,6 +2834,140 @@ void UIViewComponentPeer::onScroll (UIPanGestureRecognizer* gesture)
                       reconstructedMousePosition,
                       UIViewComponentPeer::getMouseTime ([[NSProcessInfo processInfo] systemUptime]),
                       details);
+}
+
+//==============================================================================
+static File getDroppedFilesDirectory()
+{
+    return File::getSpecialLocation (File::tempDirectory).getChildFile ("Dropped Files");
+}
+
+static String getPreferredFilenameExtension (NSString* type)
+{
+    if (@available (iOS 14, *))
+    {
+        NSString* extension = [UTType typeWithIdentifier: type].preferredFilenameExtension;
+        return extension != nil ? nsStringToJuce (extension) : String();
+    }
+
+    JUCE_BEGIN_IGNORE_WARNINGS_GCC_LIKE ("-Wdeprecated-declarations")
+    const CFUniquePtr<CFStringRef> extension { UTTypeCopyPreferredTagWithClass ((CFStringRef) type, kUTTagClassFilenameExtension) };
+    JUCE_END_IGNORE_WARNINGS_GCC_LIKE
+
+    return extension != nullptr ? String::fromCFString (extension.get()) : String();
+}
+
+static String getDroppedFileName (NSItemProvider* provider)
+{
+    const auto name = provider.suggestedName != nil ? nsStringToJuce (provider.suggestedName).replaceCharacter ('/', '_')
+                                                     : String ("Untitled");
+
+    NSString* type = provider.registeredTypeIdentifiers.firstObject;
+    const auto extension = type != nil ? getPreferredFilenameExtension (type) : String();
+
+    if (extension.isEmpty())
+        return name;
+
+    const auto suffix = "." + extension;
+    return name.endsWithIgnoreCase (suffix) ? name : name + suffix;
+}
+
+ComponentPeer::DragInfo UIViewComponentPeer::getDragInfo (id<UIDropSession> session)
+{
+    const auto directory = getDroppedFilesDirectory();
+    DragInfo info;
+
+    for (UIDragItem* item in session.items)
+        info.files.add (directory.getChildFile (getDroppedFileName (item.itemProvider)).getFullPathName());
+
+    const auto p = localToGlobal (convertToPointFloat ([session locationInView: view]));
+    info.position = detail::ScalingHelpers::screenPosToLocalPos (component, p).roundToInt();
+    return info;
+}
+
+bool UIViewComponentPeer::sendDragCallback (bool (ComponentPeer::* callback) (const DragInfo&), id<UIDropSession> session)
+{
+    const auto info = getDragInfo (session);
+    return ! info.isEmpty() && (this->*callback) (info);
+}
+
+void UIViewComponentPeer::performDrop (id<UIDropSession> session)
+{
+    struct PendingDrop
+    {
+        Component::SafePointer<Component> target;
+        DragInfo info;
+        File directory;
+        std::vector<String> copiedFiles;
+        size_t numItemsLoading = 0;
+    };
+
+    const auto info = getDragInfo (session);
+
+    if (info.isEmpty())
+        return;
+
+    auto pending = std::make_shared<PendingDrop>();
+    pending->target = &component;
+    pending->info = info;
+    pending->directory = getDroppedFilesDirectory().getChildFile (Uuid().toString());
+    pending->copiedFiles.resize ((size_t) info.files.size());
+    pending->numItemsLoading = pending->copiedFiles.size();
+
+    const auto itemLoaded = [pending] (NSUInteger index, const String& copiedFile)
+    {
+        pending->copiedFiles[index] = copiedFile;
+
+        if (--pending->numItemsLoading > 0)
+            return;
+
+        auto dropped = pending->info;
+        dropped.files.clear();
+
+        for (const auto& file : pending->copiedFiles)
+            if (file.isNotEmpty())
+                dropped.files.add (file);
+
+        auto* peer = pending->target != nullptr ? pending->target->getPeer() : nullptr;
+
+        if (peer != nullptr && ! dropped.isEmpty() && peer->handleDragDrop (dropped))
+            return;
+
+        if (peer != nullptr)
+            peer->handleDragExit (pending->info);
+
+        pending->directory.deleteRecursively();
+    };
+
+    for (NSUInteger index = 0; index < session.items.count; ++index)
+    {
+        NSItemProvider* provider = session.items[index].itemProvider;
+        NSString* type = provider.registeredTypeIdentifiers.firstObject;
+
+        if (type == nil)
+        {
+            itemLoaded (index, {});
+            continue;
+        }
+
+        // Each item gets its own folder, because items from different places can share a name
+        const auto itemDirectory = pending->directory.getChildFile (String (index));
+
+        [provider loadFileRepresentationForTypeIdentifier: type completionHandler: ^(NSURL* url, NSError*)
+        {
+            // The system deletes the file at url when this handler returns, so it must be copied here
+            const auto copiedFile = std::invoke ([&]
+            {
+                if (url == nil || itemDirectory.createDirectory().failed())
+                    return String();
+
+                const auto destination = itemDirectory.getChildFile (nsStringToJuce (url.lastPathComponent));
+                return File (nsStringToJuce (url.path)).copyFileTo (destination) ? destination.getFullPathName() : String();
+            });
+
+            MessageManager::callAsync ([itemLoaded, index, copiedFile] { itemLoaded (index, copiedFile); });
+        }];
+    }
 }
 
 //==============================================================================
