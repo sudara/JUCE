@@ -312,6 +312,7 @@ using namespace juce;
 // this subclass.
 @interface JuceTextInputTokenizer : UITextInputStringTokenizer
 {
+@public
     UIViewComponentPeer* peer;
 }
 
@@ -323,23 +324,26 @@ using namespace juce;
 @interface JuceUITextSelectionRect : UITextSelectionRect
 {
     CGRect _rect;
+    BOOL _containsStart, _containsEnd;
 }
 
 @end
 
 @implementation JuceUITextSelectionRect
 
-+ (instancetype) withRect: (CGRect) rect
++ (instancetype) withRect: (CGRect) rect containsStart: (BOOL) start containsEnd: (BOOL) end
 {
     auto* result = [[JuceUITextSelectionRect alloc] init];
     result->_rect = rect;
+    result->_containsStart = start;
+    result->_containsEnd = end;
     return [result autorelease];
 }
 
 - (CGRect) rect { return _rect; }
 - (NSWritingDirection) writingDirection { return NSWritingDirectionNatural; }
-- (BOOL) containsStart { return NO; }
-- (BOOL) containsEnd   { return NO; }
+- (BOOL) containsStart { return _containsStart; }
+- (BOOL) containsEnd   { return _containsEnd; }
 - (BOOL) isVertical    { return NO; }
 
 @end
@@ -470,6 +474,237 @@ void WindowSceneTracker::destroyDisplayInfoWindow()
     displayInfoWindow.reset();
 }
 
+//==============================================================================
+// While this exists, UIKit draws the focused TextEditor's selection and caret, so the editor's own are hidden
+class [[nodiscard]] NativeTextSelection final
+{
+public:
+    enum class NotifyUIKit { no, yes };
+    using Layout = std::tuple<Range<int>, Rectangle<int>, Rectangle<int>, Rectangle<int>>;
+
+    NativeTextSelection (UIView<UITextInput>* inputIn, id<UIInteraction> interactionIn, TextEditor& editorIn)
+        : input (inputIn),
+          interaction ([interactionIn retain]),
+          editor (&editorIn),
+          caretVisibleToRestore (editorIn.isCaretVisible()),
+          highlight (editorIn, TextEditor::highlightColourId, Colours::transparentBlack),
+          // The editor's highlighted text colour can be unreadable without its own highlight
+          highlightedText (editorIn, TextEditor::highlightedTextColourId, editorIn.findColour (TextEditor::textColourId))
+    {
+        editorIn.setCaretVisible (false);
+
+        input.frame = input.superview.bounds;
+        input.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [input addInteraction: interaction.get()];
+    }
+
+    ~NativeTextSelection()
+    {
+        [input removeInteraction: interaction.get()];
+        input.autoresizingMask = UIViewAutoresizingNone;
+        input.frame = CGRectMake (0.0, 0.0, 1.0, 1.0);
+
+        if (auto* textEditor = editor.getComponent())
+        {
+            highlight.restore (*textEditor);
+            highlightedText.restore (*textEditor);
+            textEditor->setCaretVisible (caretVisibleToRestore);
+        }
+    }
+
+    void setLayout ([[maybe_unused]] const Layout& newLayout, [[maybe_unused]] NotifyUIKit notify)
+    {
+       #if JUCE_IOS_API_VERSION_CAN_BE_BUILT (17, 0)
+        if (@available (iOS 17, *))
+        {
+            if (layout == newLayout)
+                return;
+
+            const auto previous = std::exchange (layout, newLayout);
+            auto* display = findInteraction<UITextSelectionDisplayInteraction>();
+
+            // Without this, the caret and the selection stay hidden until the first touch in the text
+            if (! previous.has_value())
+                display.activated = YES;
+
+            // UIKit closes the edit menu if it's told about a change that it made itself
+            if (notify == NotifyUIKit::no)
+                return;
+
+            // setNeedsSelectionUpdate only moves the range that UIKit already knows
+            if (previous.has_value() && std::get<Range<int>> (*previous) != std::get<Range<int>> (newLayout))
+            {
+                [input.inputDelegate selectionWillChange: input];
+                [input.inputDelegate selectionDidChange: input];
+            }
+
+            [display setNeedsSelectionUpdate];
+        }
+       #endif
+    }
+
+    void beginDrag (Point<float> positionInRoot)
+    {
+        drag = Drag { positionInRoot, {} };
+    }
+
+    // UIKit's text interaction doesn't scroll the text, unlike a UITextView
+    void dragTo (Component& root, Point<float> positionInRoot)
+    {
+        if (! drag.has_value())
+            return;
+
+        if (! drag->scroll.has_value())
+        {
+            const auto offset = positionInRoot - drag->touchStart;
+
+            // A finger also moves a little during a tap or a long press
+            if (offset.getDistanceFromOrigin() < 10.0f)
+                return;
+
+            // A gesture that has already begun owns the touch, for example to drag a selection handle
+            for (UIGestureRecognizer* gesture in input.gestureRecognizers)
+                if (gesture.state == UIGestureRecognizerStateBegan || gesture.state == UIGestureRecognizerStateChanged)
+                    return;
+
+            auto* viewport = findViewportToScroll (offset);
+
+            if (viewport == nullptr)
+                return;
+
+            drag->scroll = Scroll { viewport, positionInRoot, viewport->getViewPosition() };
+
+            // UIKit still recognises a short drag as a tap, which would move the caret
+            for (UIGestureRecognizer* gesture in input.gestureRecognizers)
+            {
+                gesture.enabled = NO;
+                gesture.enabled = YES;
+            }
+
+           #if JUCE_IOS_API_VERSION_CAN_BE_BUILT (17, 0)
+            // The menu would stay where it was while the text moves away from it
+            if (@available (iOS 17, *))
+                [findInteraction<UIEditMenuInteraction>() dismissMenu];
+           #endif
+        }
+
+        if (auto* viewport = drag->scroll->viewport.getComponent())
+        {
+            const auto offset = viewport->getLocalPoint (&root, positionInRoot) - viewport->getLocalPoint (&root, drag->scroll->start);
+            viewport->setViewPosition (drag->scroll->startViewPosition - offset.roundToInt());
+        }
+    }
+
+    void endDrag()
+    {
+        drag.reset();
+    }
+
+private:
+   #if JUCE_IOS_API_VERSION_CAN_BE_BUILT (17, 0)
+    template <typename Interaction>
+    Interaction* findInteraction() const API_AVAILABLE (ios (17))
+    {
+        for (id<UIInteraction> item in input.interactions)
+            if ([item isKindOfClass: [Interaction class]])
+                return (Interaction*) item;
+
+        return nil;
+    }
+   #endif
+
+    struct ReplacedColour final
+    {
+        ReplacedColour (Component& comp, int idIn, Colour replacementIn)
+            : id (idIn),
+              replacement (replacementIn),
+              previous (comp.isColourSpecified (idIn) ? std::make_optional (comp.findColour (idIn)) : std::nullopt)
+        {
+            comp.setColour (id, replacement);
+        }
+
+        void restore (Component& comp) const
+        {
+            // The app can set its own colour while the editor has focus
+            if (comp.findColour (id) != replacement)
+                return;
+
+            if (previous.has_value())
+                comp.setColour (id, *previous);
+            else
+                comp.removeColour (id);
+        }
+
+        int id;
+        Colour replacement;
+        std::optional<Colour> previous;
+    };
+
+    struct Scroll
+    {
+        Component::SafePointer<Viewport> viewport;
+        Point<float> start;
+        Point<int> startViewPosition;
+    };
+
+    struct Drag
+    {
+        Point<float> touchStart;
+        std::optional<Scroll> scroll;
+    };
+
+    static bool canScroll (Viewport& viewport, Point<float> offset)
+    {
+        const auto horizontal = std::abs (offset.y) < std::abs (offset.x);
+        const auto& scrollBar = horizontal ? viewport.getHorizontalScrollBar() : viewport.getVerticalScrollBar();
+        const auto limits = scrollBar.getRangeLimit();
+        const auto visible = scrollBar.getCurrentRange();
+
+        if ((horizontal ? offset.x : offset.y) > 0.0f)
+            return limits.getStart() < visible.getStart();
+
+        return visible.getEnd() < limits.getEnd();
+    }
+
+    Viewport* findViewportToScroll (Point<float> offset) const
+    {
+        if (editor == nullptr)
+            return nullptr;
+
+        auto* component = std::invoke ([&]() -> Component*
+        {
+            // The TextEditor scrolls its text with a Viewport child
+            for (auto* child : editor->getChildren())
+                if (auto* viewport = dynamic_cast<Viewport*> (child))
+                    return viewport;
+
+            return editor.getComponent();
+        });
+
+        for (; component != nullptr; component = component->getParentComponent())
+        {
+            if (auto* viewport = dynamic_cast<Viewport*> (component))
+                if (viewport->getScrollOnDragMode() != Viewport::ScrollOnDragMode::never && canScroll (*viewport, offset))
+                    return viewport;
+
+            if (component->getViewportIgnoreDragFlag())
+                return nullptr;
+        }
+
+        return nullptr;
+    }
+
+    UIView<UITextInput>* input;
+    NSUniquePtr<NSObject<UIInteraction>> interaction;
+    Component::SafePointer<TextEditor> editor;
+    const bool caretVisibleToRestore;
+    const ReplacedColour highlight, highlightedText;
+    std::optional<Layout> layout;
+    std::optional<Drag> drag;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NativeTextSelection)
+};
+
 struct UIViewPeerControllerReceiver
 {
     virtual ~UIViewPeerControllerReceiver() = default;
@@ -530,6 +765,7 @@ public:
     bool isFocused() const override;
     void grabFocus() override;
     void textInputRequired (Point<int>, TextInputTarget&) override;
+    void updateNativeTextSelection (NativeTextSelection::NotifyUIKit);
     void dismissPendingTextInput() override;
     void closeInputMethodContext() override;
 
@@ -584,6 +820,7 @@ public:
     bool fullScreen = false, insideDrawRect = false;
     NSUniquePtr<JuceTextView> hiddenTextInput { [[JuceTextView alloc] initWithOwner: this] };
     NSUniquePtr<JuceTextInputTokenizer> tokenizer { [[JuceTextInputTokenizer alloc] initWithPeer: this] };
+    std::optional<NativeTextSelection> nativeTextSelection;
     SharedResourcePointer<WindowSceneTracker> windowSceneTracker;
 
     static int64 getMouseTime (NSTimeInterval timestamp) noexcept
@@ -1362,6 +1599,17 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
 
 @end
 
+// UIKit draws the selection above all components, so parents that clip the editor don't clip the selection
+static Rectangle<int> getVisibleBounds (const Component& comp)
+{
+    auto visible = comp.getLocalBounds();
+
+    for (auto* parent = comp.getParentComponent(); parent != nullptr; parent = parent->getParentComponent())
+        visible = visible.getIntersection (comp.getLocalArea (parent, parent->getLocalBounds()));
+
+    return visible;
+}
+
 /** see https://developer.apple.com/library/archive/documentation/StringsTextFonts/Conceptual/TextAndWebiPhoneOS/LowerLevelText-HandlingTechnologies/LowerLevelText-HandlingTechnologies.html */
 @implementation JuceTextView
 
@@ -1371,6 +1619,19 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
         return owner->findCurrentTextInputTarget();
 
     return nullptr;
+}
+
+- (NativeTextSelection*) getNativeTextSelection
+{
+    if (owner != nullptr && owner->nativeTextSelection.has_value())
+        return &*owner->nativeTextSelection;
+
+    return nullptr;
+}
+
+- (juce::Point<float>) componentPositionFromPoint: (CGPoint) point
+{
+    return detail::ScalingHelpers::unscaledScreenPosToScaled (owner->getComponent(), convertToPointFloat (point));
 }
 
 - (instancetype) initWithOwner: (UIViewComponentPeer*) ownerIn
@@ -1384,12 +1645,79 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
     return self;
 }
 
+- (BOOL) pointInside: (CGPoint) point withEvent: (UIEvent*) event
+{
+    if ([self getNativeTextSelection] == nullptr)
+        return [super pointInside: point withEvent: event];
+
+    auto* comp = dynamic_cast<Component*> ([self getTextInputTarget]);
+
+    // A modal component must see this touch, so that it can dismiss itself
+    if (comp == nullptr || comp->isCurrentlyBlockedByAnotherModalComponent())
+        return NO;
+
+    if (owner->getComponent().getComponentAt ([self componentPositionFromPoint: point]) == comp)
+        return YES;
+
+    UITextRange* selected = self.selectedTextRange;
+
+    if (selected.empty)
+        return NO;
+
+    // The dots of the selection handles reach outside the editor
+    for (UITextPosition* position in @[selected.start, selected.end])
+    {
+        const auto caret = [self caretRectForPosition: position];
+
+        if (! CGRectIsEmpty (caret) && CGRectContainsPoint (CGRectInset (caret, -16.0, -16.0), point))
+            return YES;
+    }
+
+    return NO;
+}
+
+// The text interaction's gestures own these touches, so the JUCE view must not see them too.
+- (void) touchesBegan: (NSSet*) touches withEvent: (UIEvent*) event
+{
+    auto* selection = [self getNativeTextSelection];
+
+    if (selection == nullptr)
+        return;
+
+    // A Viewport only scrolls for a finger by default, not for a pen or a pointer
+    if (UITouch* touch = [touches anyObject]; [[event allTouches] count] == 1 && touch.type == UITouchTypeDirect)
+        selection->beginDrag ([self componentPositionFromPoint: [touch locationInView: self]]);
+    else
+        selection->endDrag();
+}
+
+- (void) touchesMoved: (NSSet*) touches withEvent: (UIEvent*) event
+{
+    if (auto* selection = [self getNativeTextSelection])
+        selection->dragTo (owner->getComponent(), [self componentPositionFromPoint: [[touches anyObject] locationInView: self]]);
+}
+
+- (void) touchesEnded: (NSSet*) touches withEvent: (UIEvent*) event
+{
+    if (auto* selection = [self getNativeTextSelection])
+        selection->endDrag();
+}
+
+- (void) touchesCancelled: (NSSet*) touches withEvent: (UIEvent*) event
+{
+    [self touchesEnded: touches withEvent: event];
+}
+
 - (BOOL) canPerformAction: (SEL) action withSender: (id) sender
 {
-    if ([self getTextInputTarget] != nullptr)
+    if (auto* target = [self getTextInputTarget])
     {
         if (action == @selector (paste:))
             return [[UIPasteboard generalPasteboard] hasStrings];
+
+        if ((action == @selector (cut:) || action == @selector (copy:))
+            && target->getKeyboardType() == TextInputTarget::passwordKeyboard)
+            return NO;
     }
 
     return [super canPerformAction: action withSender: sender];
@@ -1408,6 +1736,8 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
 
         if (delegate != nil)
             [delegate textDidChange: self];
+
+        owner->updateNativeTextSelection (NativeTextSelection::NotifyUIKit::no);
     }
 }
 
@@ -1430,6 +1760,8 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
 
             if (delegate != nil)
                 [delegate textDidChange: self];
+
+            owner->updateNativeTextSelection (NativeTextSelection::NotifyUIKit::no);
         }
     }
 }
@@ -1437,7 +1769,17 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
 - (void) selectAll: (id) sender
 {
     if (auto* target = [self getTextInputTarget])
+    {
+        if (delegate != nil)
+            [delegate selectionWillChange: self];
+
         target->setHighlightedRegion ({ 0, target->getTotalNumChars() });
+
+        if (delegate != nil)
+            [delegate selectionDidChange: self];
+
+        owner->updateNativeTextSelection (NativeTextSelection::NotifyUIKit::no);
+    }
 }
 
 - (void) deleteBackward
@@ -1457,6 +1799,7 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
     target->setHighlightedRegion ({ start, start });
     target->setHighlightedRegion (rangeToDelete);
     target->insertTextAtCaret ("");
+    owner->updateNativeTextSelection (NativeTextSelection::NotifyUIKit::no);
 }
 
 - (void) insertText: (NSString*) text
@@ -1508,6 +1851,7 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
 
     owner->stringBeingComposed.clear();
     owner->startOfMarkedTextInTextInputTarget = 0;
+    owner->updateNativeTextSelection (NativeTextSelection::NotifyUIKit::no);
 }
 
 - (BOOL) hasText
@@ -1539,7 +1883,10 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
 - (void) setSelectedTextRange: (JuceUITextRange*) range
 {
     if (auto* target = [self getTextInputTarget])
+    {
         target->setHighlightedRegion (range != nil ? [range range] : Range<int>());
+        owner->updateNativeTextSelection (NativeTextSelection::NotifyUIKit::no);
+    }
 }
 
 - (UITextRange*) markedTextRange
@@ -1589,6 +1936,7 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
     owner->replaceMarkedRangeWithText (target, owner->stringBeingComposed, UR::none);
     owner->stringBeingComposed.clear();
     owner->startOfMarkedTextInTextInputTarget = 0;
+    owner->updateNativeTextSelection (NativeTextSelection::NotifyUIKit::no);
 }
 
 - (NSDictionary<NSAttributedStringKey, id>*) markedTextStyle
@@ -1615,7 +1963,7 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
 
 - (id<UITextInputTokenizer>) tokenizer
 {
-    return owner->tokenizer.get();
+    return owner != nullptr ? owner->tokenizer.get() : nil;
 }
 
 - (NSWritingDirection) baseWritingDirectionForPosition: (UITextPosition*) position
@@ -1629,12 +1977,13 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
     if (position == nil)
         return CGRectZero;
 
-    // Currently we ignore the requested position and just return the text editor's caret position
     if (auto* target = [self getTextInputTarget])
     {
         if (auto* comp = dynamic_cast<Component*> (target))
         {
-            const auto areaOnDesktop = comp->localAreaToGlobal (target->getCaretRectangle());
+            const auto index = jlimit (0, target->getTotalNumChars(), position->index);
+            const auto visible = target->getCaretRectangleForCharIndex (index).getIntersection (getVisibleBounds (*comp));
+            const auto areaOnDesktop = comp->localAreaToGlobal (visible);
             return convertToCGRect (owner->globalToLocal (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop)));
         }
     }
@@ -1720,16 +2069,24 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
     {
         case UITextLayoutDirectionLeft:
         case UITextLayoutDirectionRight:
-            return position->index + (int) (offset * (direction == UITextLayoutDirectionLeft ? -1 : 1));
+        {
+            const auto index = position->index + (int) (offset * (direction == UITextLayoutDirectionLeft ? -1 : 1));
+
+            if (auto* target = [self getTextInputTarget])
+                return jlimit (0, target->getTotalNumChars(), index);
+
+            return index;
+        }
 
         case UITextLayoutDirectionUp:
         case UITextLayoutDirectionDown:
         {
             if (auto* target = [self getTextInputTarget])
             {
-                const auto originalRectangle = target->getCaretRectangleForCharIndex (position->index);
+                const auto startIndex = jlimit (0, target->getTotalNumChars(), position->index);
+                const auto originalRectangle = target->getCaretRectangleForCharIndex (startIndex);
 
-                auto testIndex = position->index;
+                auto testIndex = startIndex;
 
                 for (auto lineOffset = 0; lineOffset < offset; ++lineOffset)
                 {
@@ -1797,15 +2154,31 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
         if (auto* comp = dynamic_cast<Component*> (target))
         {
             const auto list = target->getTextBounds ([range range]);
+            const auto visibleBounds = getVisibleBounds (*comp);
+
+            const auto isEarlierInText = [] (const auto& a, const auto& b)
+            {
+                return std::tuple (a.getY(), a.getX()) < std::tuple (b.getY(), b.getX());
+            };
+
+            const auto [first, last] = std::minmax_element (list.begin(), list.end(), isEarlierInText);
 
             auto* result = [NSMutableArray arrayWithCapacity: (NSUInteger) list.getNumRectangles()];
 
             for (const auto& rect : list)
             {
-                const auto areaOnDesktop = comp->localAreaToGlobal (rect);
+                const auto visible = rect.getIntersection (visibleBounds);
+
+                if (visible.isEmpty())
+                    continue;
+
+                const auto areaOnDesktop = comp->localAreaToGlobal (visible);
                 const auto nativeArea = convertToCGRect (owner->globalToLocal (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop)));
 
-                [result addObject: [JuceUITextSelectionRect withRect: nativeArea]];
+                // An end that is scrolled out of view gets no handle
+                [result addObject: [JuceUITextSelectionRect withRect: nativeArea
+                                                       containsStart: &rect == first && visible.getX() == rect.getX()
+                                                         containsEnd: &rect == last && visible.getRight() == rect.getRight()]];
             }
 
             return result;
@@ -1835,6 +2208,7 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
     {
         target->setHighlightedRegion ([range range]);
         target->insertTextAtCaret (nsStringToJuce (text));
+        owner->updateNativeTextSelection (NativeTextSelection::NotifyUIKit::no);
     }
 }
 
@@ -1917,7 +2291,7 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
     if (granularity != UITextGranularityLine)
         return [super rangeEnclosingPosition: position withGranularity: granularity inDirection: direction];
 
-    auto* target = peer->findCurrentTextInputTarget();
+    auto* target = peer != nullptr ? peer->findCurrentTextInputTarget() : nullptr;
 
     if (target == nullptr)
         return nullptr;
@@ -2033,6 +2407,9 @@ UIViewComponentPeer::UIViewComponentPeer (Component& comp,
 
 UIViewComponentPeer::~UIViewComponentPeer()
 {
+    nativeTextSelection.reset();
+    hiddenTextInput.get()->owner = nullptr;
+    tokenizer.get()->peer = nullptr;
     windowSceneTracker->removeListener (*this);
 
     if (iOSGlobals::currentlyFocusedPeer == this)
@@ -2204,7 +2581,7 @@ bool UIViewComponentPeer::contains (Point<int> localPos, bool trueIfInAChildWind
     if (trueIfInAChildWindow)
         return v != nil;
 
-    return v == view;
+    return v == view || [v isDescendantOfView: hiddenTextInput.get()];
 }
 
 bool UIViewComponentPeer::setAlwaysOnTop (bool alwaysOnTop)
@@ -2461,8 +2838,48 @@ void UIViewComponentPeer::grabFocus()
     }
 }
 
-void UIViewComponentPeer::textInputRequired (Point<int>, TextInputTarget&)
+void UIViewComponentPeer::updateNativeTextSelection (NativeTextSelection::NotifyUIKit notify)
 {
+    if (! nativeTextSelection.has_value() || stringBeingComposed.isNotEmpty())
+        return;
+
+    auto* target = findCurrentTextInputTarget();
+    auto* comp = dynamic_cast<Component*> (target);
+
+    if (comp == nullptr)
+        return;
+
+    const auto areaInView = [&] (Rectangle<int> area)
+    {
+        return globalToLocal (detail::ScalingHelpers::scaledScreenPosToUnscaled (comp->localAreaToGlobal (area)));
+    };
+
+    const auto range = target->getHighlightedRegion();
+    nativeTextSelection->setLayout ({ range,
+                                      areaInView (target->getCaretRectangleForCharIndex (range.getStart())),
+                                      areaInView (target->getCaretRectangleForCharIndex (range.getEnd())),
+                                      areaInView (getVisibleBounds (*comp)) },
+                                    notify);
+}
+
+void UIViewComponentPeer::textInputRequired (Point<int>, [[maybe_unused]] TextInputTarget& target)
+{
+    nativeTextSelection.reset();
+
+   #if JUCE_IOS_API_VERSION_CAN_BE_BUILT (17, 0)
+    // UITextSelectionDisplayInteraction, which moves the handles when the text scrolls, needs iOS 17.
+    // Other text input targets draw their own caret and selection, and have no way to hide them.
+    if (@available (iOS 17, *))
+    {
+        if (auto* editor = dynamic_cast<TextEditor*> (&target))
+        {
+            auto* interaction = [UITextInteraction textInteractionForMode: UITextInteractionModeEditable];
+            interaction.textInput = hiddenTextInput.get();
+            nativeTextSelection.emplace (hiddenTextInput.get(), interaction, *editor);
+        }
+    }
+   #endif
+
     // We need to reload the text input session so that the keyboard can change types if necessary.
     if ([hiddenTextInput.get() isFirstResponder])
         [hiddenTextInput.get() reloadInputViews];
@@ -2486,12 +2903,14 @@ void UIViewComponentPeer::dismissPendingTextInput()
 {
     closeInputMethodContext();
     [hiddenTextInput.get() resignFirstResponder];
+    nativeTextSelection.reset();
 }
 
 //==============================================================================
 void UIViewComponentPeer::displayLinkCallback (double timestampSec)
 {
     callVBlankListeners (timestampSec);
+    updateNativeTextSelection (NativeTextSelection::NotifyUIKit::yes);
 
     if (deferredRepaints.isEmpty())
         return;
