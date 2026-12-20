@@ -2871,7 +2871,9 @@ void UIViewComponentPeer::textInputRequired (Point<int>, [[maybe_unused]] TextIn
     // Other text input targets draw their own caret and selection, and have no way to hide them.
     if (@available (iOS 17, *))
     {
-        if (auto* editor = dynamic_cast<TextEditor*> (&target))
+        auto* editor = dynamic_cast<TextEditor*> (&target);
+
+        if (editor != nullptr && (bool) editor->getProperties().getWithDefault ("nativeTextSelection", true))
         {
             auto* interaction = [UITextInteraction textInteractionForMode: UITextInteractionModeEditable];
             interaction.textInput = hiddenTextInput.get();
