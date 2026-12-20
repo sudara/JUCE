@@ -1635,7 +1635,7 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
         if (auto* comp = dynamic_cast<Component*> (target))
         {
             const auto areaOnDesktop = comp->localAreaToGlobal (target->getCaretRectangle());
-            return convertToCGRect (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop));
+            return convertToCGRect (owner->globalToLocal (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop)));
         }
     }
 
@@ -1655,7 +1655,7 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
     {
         if (auto* comp = dynamic_cast<Component*> (target))
         {
-            const auto pointOnDesktop = detail::ScalingHelpers::unscaledScreenPosToScaled (convertToPointFloat (point));
+            const auto pointOnDesktop = detail::ScalingHelpers::unscaledScreenPosToScaled (owner->localToGlobal (convertToPointFloat (point)));
             return target->getCharIndexForPoint (comp->getLocalPoint (nullptr, pointOnDesktop).roundToInt());
         }
     }
@@ -1782,7 +1782,7 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
             if (! list.isEmpty())
             {
                 const auto areaOnDesktop = comp->localAreaToGlobal (list.getRectangle (0));
-                return convertToCGRect (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop));
+                return convertToCGRect (owner->globalToLocal (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop)));
             }
         }
     }
@@ -1803,7 +1803,7 @@ static void postTraitChangeNotification (UITraitCollection* previousTraitCollect
             for (const auto& rect : list)
             {
                 const auto areaOnDesktop = comp->localAreaToGlobal (rect);
-                const auto nativeArea = convertToCGRect (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop));
+                const auto nativeArea = convertToCGRect (owner->globalToLocal (detail::ScalingHelpers::scaledScreenPosToUnscaled (areaOnDesktop)));
 
                 [result addObject: [JuceUITextSelectionRect withRect: nativeArea]];
             }
