@@ -52,6 +52,8 @@ struct AudioSessionHolder
     ~AudioSessionHolder();
 
     void handleStatusChange (bool enabled, const char* reason) const;
+    void handleMediaServicesReset() const;
+    void handleApplicationDidBecomeActive() const;
     void handleRouteChange (AVAudioSessionRouteChangeReason reason);
 
     Array<iOSAudioIODevice::Pimpl*> activeDevices;
@@ -113,6 +115,7 @@ JUCE_END_IGNORE_WARNINGS_GCC_LIKE
 - (void) audioSessionChangedInterruptionType: (NSNotification*) notification;
 - (void) handleMediaServicesReset;
 - (void) handleMediaServicesLost;
+- (void) handleApplicationDidBecomeActive;
 - (void) handleRouteChange: (NSNotification*) notification;
 @end
 
@@ -148,6 +151,11 @@ JUCE_END_IGNORE_WARNINGS_GCC_LIKE
                    selector: @selector (handleRouteChange:)
                        name: AVAudioSessionRouteChangeNotification
                      object: session];
+
+        [centre addObserver: self
+                   selector: @selector (handleApplicationDidBecomeActive)
+                       name: UIApplicationDidBecomeActiveNotification
+                     object: nil];
     }
     else
     {
@@ -192,12 +200,17 @@ JUCE_END_IGNORE_WARNINGS_GCC_LIKE
 
 - (void) handleMediaServicesReset
 {
-    audioSessionHolder->handleStatusChange (true, "AVAudioSessionMediaServicesWereResetNotification");
+    audioSessionHolder->handleMediaServicesReset();
 }
 
 - (void) handleMediaServicesLost
 {
     audioSessionHolder->handleStatusChange (false, "AVAudioSessionMediaServicesWereLostNotification");
+}
+
+- (void) handleApplicationDidBecomeActive
+{
+    audioSessionHolder->handleApplicationDidBecomeActive();
 }
 
 - (void) handleRouteChange: (NSNotification*) notification
@@ -408,6 +421,13 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
                 jassert (success);
             }
         }
+    }
+
+    void activateAudioSession()
+    {
+        setAudioSessionActive (true);
+        setAudioSessionCategory (requestedInputChannels > 0 ? AVAudioSessionCategoryPlayAndRecord
+                                                            : AVAudioSessionCategoryPlayback);
     }
 
     int getBufferSize (const double currentSampleRate)
@@ -706,9 +726,7 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
                             << ", targetSampleRate: " << targetSampleRate
                             << ", targetBufferSize: " << targetBufferSize);
 
-        setAudioSessionActive (true);
-        setAudioSessionCategory (requestedInputChannels > 0 ? AVAudioSessionCategoryPlayAndRecord
-                                                            : AVAudioSessionCategoryPlayback);
+        activateAudioSession();
         channelData.reconfigure (requestedInputChannels, requestedOutputChannels);
         setTargetSampleRateAndBufferSize();
         updateHardwareInfo (true);
@@ -994,6 +1012,43 @@ struct iOSAudioIODevice::Pimpl final : public AsyncUpdater
 
         if (! enabled)
             invokeAudioDeviceErrorCallback (reason);
+    }
+
+    void handleMediaServicesReset()
+    {
+        if (audioUnit != nullptr)
+            reopen();
+    }
+
+    void handleApplicationDidBecomeActive()
+    {
+        // The end of an interruption isn't always delivered, and restarting
+        // the audio unit can fail while the app is in the background.
+        if (audioUnit != nullptr
+            && ! isAudioUnitRunning()
+            && [[AVAudioSession sharedInstance] setActive: YES error: nil])
+        {
+            reopen();
+        }
+    }
+
+    bool isAudioUnitRunning() const
+    {
+        UInt32 running = 0;
+        UInt32 dataSize = sizeof (running);
+
+        return AudioUnitGetProperty (audioUnit, kAudioOutputUnitProperty_IsRunning,
+                                     kAudioUnitScope_Global, 0, &running, &dataSize) == noErr
+               && running != 0;
+    }
+
+    void reopen()
+    {
+        JUCE_IOS_AUDIO_LOG ("Reopening audio device");
+
+        isRunning = true;
+        activateAudioSession();
+        restart();
     }
 
     void handleRouteChange (AVAudioSessionRouteChangeReason reason)
@@ -1724,6 +1779,18 @@ void AudioSessionHolder::handleStatusChange (bool enabled, const char* reason) c
 {
     for (auto device: activeDevices)
         device->handleStatusChange (enabled, reason);
+}
+
+void AudioSessionHolder::handleMediaServicesReset() const
+{
+    for (auto device: activeDevices)
+        device->handleMediaServicesReset();
+}
+
+void AudioSessionHolder::handleApplicationDidBecomeActive() const
+{
+    for (auto device: activeDevices)
+        device->handleApplicationDidBecomeActive();
 }
 
 void AudioSessionHolder::handleRouteChange (AVAudioSessionRouteChangeReason reason)
