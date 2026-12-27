@@ -480,7 +480,7 @@ class [[nodiscard]] NativeTextSelection final
 {
 public:
     enum class NotifyUIKit { no, yes };
-    using Layout = std::tuple<Range<int>, Rectangle<int>, Rectangle<int>, Rectangle<int>>;
+    using Appearance = std::tuple<Range<int>, Rectangle<int>, Rectangle<int>, Rectangle<int>, Colour>;
 
     NativeTextSelection (UIView<UITextInput>* inputIn, id<UIInteraction> interactionIn, TextEditor& editorIn)
         : input (inputIn),
@@ -503,6 +503,7 @@ public:
         [input removeInteraction: interaction.get()];
         input.autoresizingMask = UIViewAutoresizingNone;
         input.frame = CGRectMake (0.0, 0.0, 1.0, 1.0);
+        input.tintColor = nil;
 
         if (auto* textEditor = editor.getComponent())
         {
@@ -512,16 +513,22 @@ public:
         }
     }
 
-    void setLayout ([[maybe_unused]] const Layout& newLayout, [[maybe_unused]] NotifyUIKit notify)
+    void setAppearance ([[maybe_unused]] const Appearance& newAppearance, [[maybe_unused]] NotifyUIKit notify)
     {
        #if JUCE_IOS_API_VERSION_CAN_BE_BUILT (17, 0)
         if (@available (iOS 17, *))
         {
-            if (layout == newLayout)
+            if (appearance == newAppearance)
                 return;
 
-            const auto previous = std::exchange (layout, newLayout);
+            const auto previous = std::exchange (appearance, newAppearance);
             auto* display = findInteraction<UITextSelectionDisplayInteraction>();
+
+            const auto colour = std::get<Colour> (newAppearance);
+            input.tintColor = [UIColor colorWithRed: colour.getFloatRed()
+                                              green: colour.getFloatGreen()
+                                               blue: colour.getFloatBlue()
+                                              alpha: colour.getFloatAlpha()];
 
             // Without this, the caret and the selection stay hidden until the first touch in the text
             if (! previous.has_value())
@@ -532,7 +539,7 @@ public:
                 return;
 
             // setNeedsSelectionUpdate only moves the range that UIKit already knows
-            if (previous.has_value() && std::get<Range<int>> (*previous) != std::get<Range<int>> (newLayout))
+            if (previous.has_value() && std::get<Range<int>> (*previous) != std::get<Range<int>> (newAppearance))
             {
                 [input.inputDelegate selectionWillChange: input];
                 [input.inputDelegate selectionDidChange: input];
@@ -699,7 +706,7 @@ private:
     Component::SafePointer<TextEditor> editor;
     const bool caretVisibleToRestore;
     const ReplacedColour highlight, highlightedText;
-    std::optional<Layout> layout;
+    std::optional<Appearance> appearance;
     std::optional<Drag> drag;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NativeTextSelection)
@@ -3028,11 +3035,12 @@ void UIViewComponentPeer::updateNativeTextSelection (NativeTextSelection::Notify
     };
 
     const auto range = target->getHighlightedRegion();
-    nativeTextSelection->setLayout ({ range,
-                                      areaInView (target->getCaretRectangleForCharIndex (range.getStart())),
-                                      areaInView (target->getCaretRectangleForCharIndex (range.getEnd())),
-                                      areaInView (getVisibleBounds (*comp)) },
-                                    notify);
+    nativeTextSelection->setAppearance ({ range,
+                                          areaInView (target->getCaretRectangleForCharIndex (range.getStart())),
+                                          areaInView (target->getCaretRectangleForCharIndex (range.getEnd())),
+                                          areaInView (getVisibleBounds (*comp)),
+                                          comp->findColour (CaretComponent::caretColourId, true) },
+                                        notify);
 }
 
 void UIViewComponentPeer::textInputRequired (Point<int>, [[maybe_unused]] TextInputTarget& target)
